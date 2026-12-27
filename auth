@@ -1,0 +1,181 @@
+"""Supabase Auth login, session handling and role checks."""
+import base64
+import json
+from urllib.parse import urlparse
+
+import httpx
+import streamlit as st
+from supabase import ClientOptions, create_client
+from supabase_auth.errors import AuthApiError, AuthError, AuthRetryableError
+
+ALLOWED_ROLES = {"admin", "teacher"}
+
+MSG_EMPTY = "Enter both your email and your password."
+MSG_CREDENTIALS = "Incorrect email or password."
+MSG_CONNECTION = (
+    "Could not reach the login server. Check your internet connection. If it "
+    "keeps happening, check SUPABASE_URL and that the Supabase project is not paused."
+)
+MSG_API_KEY = "Configuration error: Supabase rejected SUPABASE_KEY. Check the key and project URL."
+MSG_NOT_AUTHORIZED = "This account is not authorized to use this application."
+MSG_ENDED = "Your session has ended. Please log in again."
+
+
+class ConfigError(Exception):
+    pass
+
+
+class LoginError(Exception):
+    """An error whose message is safe to show to the user."""
+
+
+def _is_secret_key(key):
+    if key.startswith("sb_secret_"):
+        return True
+    try:  # legacy keys are JWTs that carry their role
+        payload = key.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get("role") == "service_role"
+    except (IndexError, ValueError, AttributeError):
+        return False
+
+
+def load_config():
+    try:
+        url = str(st.secrets["SUPABASE_URL"]).strip()
+        key = str(st.secrets["SUPABASE_KEY"]).strip()
+    except Exception as exc:
+        raise ConfigError("SUPABASE_URL and SUPABASE_KEY must be set in Streamlit Secrets.") from exc
+    parsed = urlparse(url)
+    local = parsed.hostname in ("localhost", "127.0.0.1")
+    if not parsed.hostname or not (parsed.scheme == "https" or local) or "YOUR-" in url:
+        raise ConfigError("SUPABASE_URL must look like https://<project-ref>.supabase.co")
+    if not key or "YOUR-" in key:
+        raise ConfigError("SUPABASE_KEY is empty or still the example value.")
+    if _is_secret_key(key):
+        raise ConfigError("SUPABASE_KEY is a secret/service_role key. Use the publishable or anon key.")
+    return url, key
+
+
+def get_client():
+    """One client per browser session. A shared (cached) client would mix up users."""
+    config = load_config()
+    if st.session_state.get("sb_config") != config:
+        try:
+            st.session_state.sb_client = create_client(
+                *config,
+                options=ClientOptions(
+                    auto_refresh_token=False,  # get_session() refreshes when needed
+                    httpx_client=httpx.Client(timeout=15),
+                ),
+            )
+        except Exception as exc:
+            raise ConfigError("Could not initialize Supabase. Check SUPABASE_URL and SUPABASE_KEY.") from exc
+        st.session_state.sb_config = config
+        st.session_state.pop("auth_user", None)
+    return st.session_state.sb_client
+
+
+def _translate(exc):
+    """Turn a library exception into an accurate message. Only a real
+    credential rejection may say that the email or password is wrong."""
+    if isinstance(exc, (AuthRetryableError, httpx.TransportError)):
+        return MSG_CONNECTION
+    if isinstance(exc, AuthApiError):
+        if exc.code == "invalid_credentials" or exc.message == "Invalid login credentials":
+            return MSG_CREDENTIALS
+        if "api key" in exc.message.lower():
+            return MSG_API_KEY
+        if exc.code == "email_not_confirmed":
+            return "This email address is not confirmed yet. Ask the administrator to confirm it."
+        if exc.code == "user_banned":
+            return "This account is disabled. Contact the administrator."
+        if exc.code == "email_provider_disabled":
+            return "Configuration error: email login is disabled in Supabase."
+        if exc.status == 429:
+            return "Too many attempts. Wait a few minutes and try again."
+    code = getattr(exc, "status", None) or getattr(exc, "code", None) or type(exc).__name__
+    return f"The login server returned an error ({code}). Your password may be fine. Try again later."
+
+
+def _role_of(user):
+    # app_metadata can only be changed server-side. Never trust user_metadata.
+    return (user.app_metadata or {}).get("role")
+
+
+def _remember(user):
+    st.session_state.auth_user = {"id": user.id, "email": user.email, "role": _role_of(user)}
+
+
+def _forget():
+    for name in list(st.session_state.keys()):
+        del st.session_state[name]
+
+
+def login(email, password):
+    email = (email or "").strip()
+    if not email or not password:
+        raise LoginError(MSG_EMPTY)
+    client = get_client()
+    try:
+        # The password is passed through exactly as typed.
+        response = client.auth.sign_in_with_password({"email": email, "password": password})
+    except (AuthError, httpx.HTTPError) as exc:
+        raise LoginError(_translate(exc)) from exc
+    except Exception as exc:
+        raise LoginError(f"Unexpected login error ({type(exc).__name__}). Check the server logs.") from exc
+    if not response.user or not response.session:
+        raise LoginError("The login server sent an incomplete response. Try again.")
+    if _role_of(response.user) not in ALLOWED_ROLES:
+        _sign_out_quietly(client)
+        raise LoginError(MSG_NOT_AUTHORIZED)
+    _remember(response.user)
+
+
+def current_user():
+    """Return the logged-in user or None. Raises LoginError if the session
+    cannot be checked right now (the person stays logged in)."""
+    if "auth_user" not in st.session_state:
+        return None
+    client = get_client()
+    try:
+        session = client.auth.get_session()
+    except (AuthError, httpx.HTTPError) as exc:
+        rejected = isinstance(exc, AuthApiError) and exc.status in (400, 401, 403)
+        if rejected and "api key" not in exc.message.lower():
+            session = None
+        else:
+            raise LoginError(_translate(exc)) from exc
+    if not session or _role_of(session.user) not in ALLOWED_ROLES:
+        logout()
+        st.session_state.notice = MSG_ENDED
+        return None
+    _remember(session.user)
+    return st.session_state.auth_user
+
+
+def _sign_out_quietly(client):
+    try:
+        client.auth.sign_out({"scope": "local"})
+    except Exception:
+        pass  # the local session is discarded below in every case
+
+
+def logout():
+    client = st.session_state.get("sb_client")
+    if client:
+        _sign_out_quietly(client)
+    _forget()
+
+
+def require_role(*roles):
+    """Call at the top of every protected page."""
+    try:
+        user = current_user()
+    except (ConfigError, LoginError) as exc:
+        st.error(str(exc))
+        st.stop()
+    if not user or user["role"] not in (roles or ALLOWED_ROLES):
+        st.error("Access denied. You do not have permission to view this page.")
+        st.stop()
+    return user
